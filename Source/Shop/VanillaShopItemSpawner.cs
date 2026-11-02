@@ -1,19 +1,13 @@
 using System;
 using System.Collections.Generic;
-using System.Reflection;
+using MoreStandsForShops.Patches;
+using MoreStandsForShops.Utilities;
 using UnityEngine;
 
 namespace MoreStandsForShops.Shop;
 
 internal static class VanillaShopItemSpawner
 {
-    private static readonly MethodInfo SpawnShopItemMethod = typeof(PunManager).GetMethod(
-        "SpawnShopItem",
-        BindingFlags.Instance | BindingFlags.NonPublic,
-        null,
-        new[] { typeof(ItemVolume), typeof(List<Item>), typeof(int).MakeByRefType(), typeof(bool) },
-        null);
-
     internal static bool IsCallingVanilla { get; private set; }
 
     internal static bool TrySpawnSingle(
@@ -23,12 +17,10 @@ internal static class VanillaShopItemSpawner
         bool isSecret,
         float? worldEulerXOverride = null)
     {
-        if (punManager == null || itemVolume == null || item == null || SpawnShopItemMethod == null)
+        if (punManager == null || itemVolume == null || item == null || VanillaShopApi.SpawnShopItem == null)
             return false;
 
         List<Item> singleItemPool = new() { item };
-        int tempSpawnCount = 0;
-        object[] args = { itemVolume, singleItemPool, tempSpawnCount, isSecret };
         Quaternion originalSpawnRotation = item.spawnRotationOffset;
 
         try
@@ -54,7 +46,15 @@ internal static class VanillaShopItemSpawner
             }
 
             IsCallingVanilla = true;
-            return (bool)SpawnShopItemMethod.Invoke(punManager, args);
+
+            // Hand vanilla the spawn record list it is currently filling so the item takes
+            // the same deferred instantiation path as the slots vanilla picks itself.
+            return VanillaShopApi.InvokeSpawnShopItem(
+                punManager,
+                itemVolume,
+                singleItemPool,
+                isSecret,
+                ShopSpawnFlow.CurrentSpawnList);
         }
         catch (Exception ex)
         {

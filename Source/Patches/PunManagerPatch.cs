@@ -1,46 +1,113 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using HarmonyLib;
 using MoreStandsForShops.Shop;
 using MoreStandsForShops.Spawners;
 using MoreStandsForShops.Utilities;
+using UnityEngine;
 
 namespace MoreStandsForShops.Patches;
 
-[HarmonyPatch(typeof(PunManager))]
-internal static class PunManagerPatch
+/// <summary>
+/// Wraps the vanilla shop population. The target is resolved through
+/// <see cref="VanillaShopApi"/> because v0.5.0 added a
+/// <c>ShopPopulateItemVolumes(List&lt;PunManager.ItemSpawn&gt;)</c> overload that holds
+/// the implementation while the parameterless one became an unused wrapper.
+/// </summary>
+[HarmonyPatch]
+internal static class ShopPopulateItemVolumesPatch
 {
-    [HarmonyPrefix]
-    [HarmonyPatch(nameof(PunManager.ShopPopulateItemVolumes))]
-    private static void ShopPopulateItemVolumesPrefix(PunManager __instance)
+    private static IEnumerable<MethodBase> TargetMethods()
     {
+        MethodInfo target = VanillaShopApi.ShopPopulateItemVolumes;
+        if (target != null)
+            yield return target;
+    }
+
+    [HarmonyPrefix]
+    private static void ShopPopulateItemVolumesPrefix(PunManager __instance, object[] __args)
+    {
+        // __args[0] is the spawn record list on v0.5.0 and absent on the older signature.
+        ShopSpawnFlow.BeginVanillaPopulate(__args is { Length: > 0 } ? __args[0] : null);
+
         if (!Plugin.EnableMod.Value || !SemiFunc.IsMasterClientOrSingleplayer() || !SemiFunc.RunIsShop())
         {
             return;
         }
 
-        RunCustomizationStep(
+        PunManagerPatch.RunCustomizationStep(
             "prepare custom shop population",
             () => ShopSpawnFlow.PrepareBeforeVanillaPopulate(__instance));
     }
 
     [HarmonyPostfix]
-    [HarmonyPatch(nameof(PunManager.ShopPopulateItemVolumes))]
     private static void ShopPopulateItemVolumesPostfix()
+    {
+        try
+        {
+            if (!Plugin.EnableMod.Value || !SemiFunc.IsMasterClientOrSingleplayer() || !SemiFunc.RunIsShop())
+            {
+                return;
+            }
+
+            PunManagerPatch.RunCustomizationStep("audit populated shop", ShopSpawnFlow.LogPostPopulateResults);
+            PunManagerPatch.RunCustomizationStep(
+                "finalize table stabilization",
+                ShopTableItemPlacementController.FinalizePopulation);
+            PunManagerPatch.RunCustomizationStep(
+                "schedule cart overlap recheck",
+                UpgradeStandSpawner.SchedulePostPopulateCartOverlapRecheck);
+        }
+        finally
+        {
+            ShopSpawnFlow.EndVanillaPopulate();
+        }
+    }
+}
+
+/// <summary>
+/// Applies the table placement rules once a deferred spawn record is instantiated.
+/// From v0.5.0 on, <c>SpawnShopItem</c> only records the spawn and
+/// <c>PunManager.ItemSpawnApply</c> creates the object later from the level generator,
+/// so the spawned item does not exist yet while the slot is being handled.
+/// </summary>
+[HarmonyPatch]
+internal static class ItemSpawnApplyPatch
+{
+    private static IEnumerable<MethodBase> TargetMethods()
+    {
+        MethodInfo target = VanillaShopApi.ItemSpawnApply;
+        if (target != null)
+            yield return target;
+    }
+
+    [HarmonyPostfix]
+    private static void ItemSpawnApplyPostfix(object[] __args)
     {
         if (!Plugin.EnableMod.Value || !SemiFunc.IsMasterClientOrSingleplayer() || !SemiFunc.RunIsShop())
         {
             return;
         }
 
-        RunCustomizationStep("audit populated shop", ShopSpawnFlow.LogPostPopulateResults);
-        RunCustomizationStep("finalize table stabilization", ShopTableItemPlacementController.FinalizePopulation);
-        RunCustomizationStep(
-            "schedule cart overlap recheck",
-            UpgradeStandSpawner.SchedulePostPopulateCartOverlapRecheck);
+        if (__args is not { Length: > 0 } || !VanillaShopApi.TryGetSpawnPosition(__args[0], out Vector3 position))
+        {
+            return;
+        }
+
+        PunManagerPatch.RunCustomizationStep(
+            "place deferred table item",
+            () => ShopTableItemPlacementController.NoteDeferredSpawnApplied(position));
+
+        // Carts are recorded during population like everything else and only exist from
+        // here on, so the stand's cart audit has to be told that something has appeared.
+        UpgradeStandSpawner.NoteDeferredSpawnApplied();
     }
+}
 
-
+[HarmonyPatch(typeof(PunManager))]
+internal static class PunManagerPatch
+{
     [HarmonyPrefix]
     [HarmonyPatch("SpawnShopItem")]
     private static bool SpawnShopItemPrefix(PunManager __instance, ItemVolume itemVolume, List<Item> itemList, ref int spawnCount, bool isSecret, ref bool __result)
@@ -73,7 +140,7 @@ internal static class PunManagerPatch
         LogTableMultiSizeSpawnCandidate(itemVolume, itemList);
 
         return true;
-        
+
     }
 
 
@@ -90,7 +157,7 @@ internal static class PunManagerPatch
             "record adaptive table spawn",
             () => ShopSpawnFlow.NoteSpawnShopItemResult(itemVolume, __result));
     }
-    
+
     private static void LogTableMultiSizeSpawnCandidate(ItemVolume itemVolume, List<Item> itemList)
     {
         if (!Plugin.DebugLogs.Value || itemVolume == null || itemList == null)
@@ -116,7 +183,7 @@ internal static class PunManagerPatch
             $"itemVolume={selected.itemVolume}, local={itemVolume.transform.localPosition}, " +
             $"world={itemVolume.transform.position}, yaw={itemVolume.transform.eulerAngles.y:F1}.");
     }
-    
+
 
     private static Item PredictVanillaSelectedItem(ItemVolume itemVolume, List<Item> itemList)
     {
@@ -129,7 +196,7 @@ internal static class PunManagerPatch
 
         return null;
     }
-    
+
 
     private static string ItemName(Item item)
     {
@@ -140,7 +207,7 @@ internal static class PunManagerPatch
     }
 
 
-    private static void RunCustomizationStep(string stepName, Action action)
+    internal static void RunCustomizationStep(string stepName, Action action)
     {
         try
         {
@@ -152,5 +219,5 @@ internal static class PunManagerPatch
                 $"[PunManagerPatch] Failed to {stepName}; continuing vanilla shop flow. {ex}");
         }
     }
-    
+
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -12,6 +13,14 @@ internal sealed class ShopSceneCache
 
     private readonly Dictionary<int, string> pathByInstanceId = new();
     private readonly Dictionary<string, Transform> transformByPath = new(StringComparer.Ordinal);
+
+    // Fallback index used when an exact path misses. R.E.P.O. v0.5.0 renamed the shop
+    // module prefabs with a trailing space, turning "Middle Stands(Clone)" into
+    // "Middle Stands (Clone)", which silently broke every anchor the stands look up.
+    // Ignoring whitespace and case keeps the stored paths working across that kind of
+    // vanilla rename in either direction.
+    private readonly Dictionary<string, Transform> transformByLooseKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> reportedLooseMatches = new(StringComparer.Ordinal);
     private readonly int sceneHandle;
 
     private ShopSceneCache()
@@ -61,6 +70,9 @@ internal sealed class ShopSceneCache
             // while synchronized paths use the indexed key above.
             if (!transformByPath.ContainsKey(legacyPath))
                 transformByPath.Add(legacyPath, transform);
+
+            IndexLooseKey(path, transform);
+            IndexLooseKey(legacyPath, transform);
         }
 
         if (Plugin.DebugLogs?.Value == true)
@@ -131,7 +143,48 @@ internal sealed class ShopSceneCache
             }
         }
 
+        // Only after every exact form missed, so a real match always wins.
+        foreach (string candidate in GetPathCandidates(path))
+        {
+            if (!transformByLooseKey.TryGetValue(BuildLooseKey(candidate), out Transform loose) ||
+                loose == null)
+            {
+                continue;
+            }
+
+            if (reportedLooseMatches.Add(candidate))
+            {
+                Plugin.Log.LogInfo(
+                    $"[ShopSceneCache] Path \"{candidate}\" matched \"{GetTransformPath(loose)}\" " +
+                    "by ignoring spacing and case; vanilla renamed this object.");
+            }
+
+            return loose;
+        }
+
         return null;
+    }
+
+    private void IndexLooseKey(string path, Transform transform)
+    {
+        string key = BuildLooseKey(path);
+
+        // First match wins, mirroring the name-only lookup above.
+        if (!transformByLooseKey.ContainsKey(key))
+            transformByLooseKey.Add(key, transform);
+    }
+
+    private static string BuildLooseKey(string path)
+    {
+        var builder = new StringBuilder(path.Length);
+
+        foreach (char character in path)
+        {
+            if (!char.IsWhiteSpace(character))
+                builder.Append(character);
+        }
+
+        return builder.ToString();
     }
 
     internal string GetTransformPath(Transform transform)

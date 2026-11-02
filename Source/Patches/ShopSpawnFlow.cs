@@ -10,8 +10,32 @@ internal static class ShopSpawnFlow
 {
     internal static bool IsCallingVanilla => VanillaShopItemSpawner.IsCallingVanilla;
 
+    /// <summary>
+    /// The spawn record list vanilla is currently populating, boxed because
+    /// <c>PunManager.ItemSpawn</c> is a private nested type. Null on the pre-v0.5.0
+    /// signature and whenever vanilla instantiates items immediately.
+    /// </summary>
+    internal static object CurrentSpawnList { get; private set; }
+
+    /// <summary>
+    /// True while vanilla only records spawns for <c>PunManager.ItemSpawnApply</c> to
+    /// instantiate later, so no spawned object exists yet when a slot is handled.
+    /// </summary>
+    internal static bool IsSpawnDeferred => CurrentSpawnList != null;
+
+    internal static void BeginVanillaPopulate(object spawnList)
+    {
+        CurrentSpawnList = spawnList;
+    }
+
+    internal static void EndVanillaPopulate()
+    {
+        CurrentSpawnList = null;
+    }
+
     internal static void ResetForShop()
     {
+        EndVanillaPopulate();
         ShopSceneCache.Rebuild();
         ShelfSpawnController.ResetForShop();
         MultiSizeSlotController.ResetForShop();
@@ -59,7 +83,7 @@ internal static class ShopSpawnFlow
     internal static void NoteSpawnShopItemResult(ItemVolume itemVolume, bool spawned)
     {
         MultiSizeSlotController.NoteSpawnResult(itemVolume, spawned);
-        ShopTableItemPlacementController.NoteSpawn(itemVolume, spawned);
+        ShopTableItemPlacementController.NoteSpawn(itemVolume, spawned, IsSpawnDeferred);
     }
 
 

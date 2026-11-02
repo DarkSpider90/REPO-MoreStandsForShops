@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.2
+
+* The guard that protects the item catalogue no longer refuses a rebuild it cannot trace to a mod, and no longer blames the engine for one.
+
+## 1.3.1
+
+* Items that need an extra place in the truck are now put down inside the truck itself, measured from its own shelves, instead of on the floor of the bay around it.
+* Power crystals are no longer given a place. The charging station turns a bought crystal into charge on its own, so one was never meant to be standing in the truck.
+
+## 1.3.0
+
+* You now get every copy of an item you paid for. The game quietly capped a delivery at the number of copies it expects you to be able to buy - one gun, three grenades - and dropped the rest without refunding them.
+* Items that do not fit the truck's few built-in places are now put down in the free space inside the truck itself, instead of being lost on the way to the level.
+* Fixed modded shop purchases never arriving in the truck. Another mod was asking the game to rebuild its item catalogue on every level load, which since the last game update throws every modded item out of it; that request is now refused and the log names the mod that made it.
+* The mod no longer needs a separate spawn-limit mod alongside it.
+
+
+## 1.2.1
+
+* The table is now found by feeling for its edges rather than by reading a collider's size, so tables that share a collider with the room they stand in get the improved item spacing too.
+
+## 1.2.0
+
+* Updated for R.E.P.O. v0.5.0.
+* Shop items are arranged better on the tables: far fewer of them overlap, clip the wall or end up sitting on top of each other.
+* Carts are pushed clear again when a stand spawns where one is standing.
+* Modded shop items show up in the shop again, and stay with you when a level changes.
+
 ## 1.1.17
 
 * Made the Photon Blaster and Semibot Walkies display adjustment a deterministic +90-degree yaw instead of choosing between opposite quarter turns from overlap measurements.

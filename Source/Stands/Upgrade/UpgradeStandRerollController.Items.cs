@@ -31,9 +31,19 @@ internal sealed partial class UpgradeStandRerollController
             replacements.Add(new PendingReplacement(cached.Upgrade, replacement, cached.Position, cached.Rotation));
         }
 
-        if (Plugin.DebugLogs.Value)
+        if (replacements.Count < upgrades.Count)
         {
-            if (Plugin.DebugLogs.Value) Plugin.Log.LogInfo(
+            // Those originals are kept rather than replaced, so the stand must not end
+            // up with fewer upgrades than it started with. Reported unconditionally
+            // because a shrinking stand is the symptom players notice.
+            Plugin.Log.LogWarning(
+                $"[UpgradeStandReroll.Items] Only {replacements.Count} of {upgrades.Count} upgrade(s) got a " +
+                "replacement; the rest keep their current upgrade. Every other registered upgrade reached its " +
+                "Same Item Copies limit or is not eligible.");
+        }
+        else if (Plugin.DebugLogs.Value)
+        {
+            Plugin.Log.LogInfo(
                 $"[UpgradeStandReroll.Items] Built replacement list. " +
                 $"source={upgrades.Count}, replacements={replacements.Count}.");
         }

@@ -57,6 +57,16 @@
       <Private>false</Private>
     </Reference>
 
+    <!-- Needed since R.E.P.O. v0.5.0: LocalizedAsset.GetLocalizedString takes a Locale. -->
+    <Reference Include="Unity.Localization">
+      <HintPath>$(GameManagedPath)\Unity.Localization.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.LocalizationModule">
+      <HintPath>$(GameManagedPath)\UnityEngine.LocalizationModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
     <!-- Game assemblies -->
     <Reference Include="Assembly-CSharp">
       <HintPath>$(GameManagedPath)\Assembly-CSharp.dll</HintPath>

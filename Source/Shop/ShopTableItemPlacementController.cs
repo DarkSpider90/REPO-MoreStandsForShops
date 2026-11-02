@@ -20,11 +20,24 @@ internal static class ShopTableItemPlacementController
     private const float FootprintPadding = 0.015f;
     private const float SpawnLookupMaxSqrDistance = 0.04f;
 
-    private static readonly float[] StandardYawTurns = { 0f };
-    private static readonly float[] QuarterTurnYawTurns = { 90f };
+    // Yaw turns tried in order of preference. The first entry is the authored look and
+    // wins every tie, so nothing moves while a slot is clear. The rest are reached only
+    // when the authored turn overlaps something already placed. A footprint is the item's
+    // axis-aligned extent, so a quarter turn swaps the long and short sides of anything
+    // elongated, which is what frees a slot whose neighbour is in the way.
+    private static readonly float[] StandardYawTurns = { 0f, 90f, 270f, 180f };
+    private static readonly float[] QuarterTurnYawTurns = { 90f, 0f, 270f, 180f };
     private static readonly List<ReservedFootprint> ReservedFootprints = new();
+    private static readonly List<PendingTablePlacement> PendingPlacements = new();
     private static readonly HashSet<int> PlacedObjectIds = new();
     private static readonly Collider[] SpawnLookupHits = new Collider[64];
+    private static readonly Collider[] LevelProbeHits = new Collider[32];
+
+    /// <summary>How far above its base the item is probed, to miss the table underneath.</summary>
+    private const float LevelProbeLift = 0.04f;
+
+    /// <summary>Slack so an item resting against a surface does not read as inside it.</summary>
+    private const float LevelProbeShrink = 0.02f;
     private static readonly HashSet<int> StabilizedViewIds = new();
     private static readonly List<ShopTableItemStabilizer> ActiveStabilizers = new();
     private static Coroutine _masterRecoveryRoutine;
@@ -47,10 +60,17 @@ internal static class ShopTableItemPlacementController
         ActiveStabilizers.Clear();
         StabilizedViewIds.Clear();
         ReservedFootprints.Clear();
+        PendingPlacements.Clear();
         PlacedObjectIds.Clear();
     }
 
-    internal static void NoteSpawn(ItemVolume itemVolume, bool spawned)
+    /// <summary>
+    /// Handles a table slot vanilla has just filled. From v0.5.0 on the spawn is only
+    /// recorded during population and instantiated later by
+    /// <c>PunManager.ItemSpawnApply</c>, so the placement has to wait for
+    /// <see cref="NoteDeferredSpawnApplied"/> instead of running right here.
+    /// </summary>
+    internal static void NoteSpawn(ItemVolume itemVolume, bool spawned, bool deferred)
     {
         if (!spawned || itemVolume == null || !SemiFunc.IsMasterClientOrSingleplayer())
             return;
@@ -59,12 +79,52 @@ internal static class ShopTableItemPlacementController
         if (marker == null || string.IsNullOrEmpty(marker.GroupId))
             return;
 
-        ItemAttributes attributes = FindNewSpawnedItem(itemVolume.transform.position);
+        Vector3 spawnPosition = itemVolume.transform.position;
+
+        if (deferred)
+        {
+            PendingPlacements.Add(new PendingTablePlacement(spawnPosition, marker.GroupId));
+
+            if (Plugin.DebugLogs.Value)
+            {
+                Plugin.Log.LogInfo(
+                    $"[TableItemPlacement] Queued deferred placement: group={marker.GroupId}, " +
+                    $"position={spawnPosition}, pending={PendingPlacements.Count}.");
+            }
+
+            return;
+        }
+
+        ApplyPlacement(spawnPosition, marker.GroupId);
+    }
+
+    /// <summary>
+    /// Applies a queued placement once vanilla instantiated the recorded spawn.
+    /// </summary>
+    internal static void NoteDeferredSpawnApplied(Vector3 spawnPosition)
+    {
+        int index = PendingPlacements.FindIndex(pending =>
+            VanillaShopApi.IsSamePosition(pending.Position, spawnPosition));
+        if (index < 0)
+            return;
+
+        PendingTablePlacement placement = PendingPlacements[index];
+        PendingPlacements.RemoveAt(index);
+
+        ApplyPlacement(placement.Position, placement.GroupId);
+
+        if (PendingPlacements.Count == 0 && _populationFinalized)
+            PublishStabilizedViewIds();
+    }
+
+    private static void ApplyPlacement(Vector3 spawnPosition, string groupId)
+    {
+        ItemAttributes attributes = FindNewSpawnedItem(spawnPosition);
         if (attributes == null)
         {
             Plugin.Log.LogWarning(
                 $"[TableItemPlacement] Spawned table item was not found near " +
-                $"{itemVolume.transform.position}; group={marker.GroupId}. Keeping the vanilla spawn.");
+                $"{spawnPosition}; group={groupId}. Keeping the vanilla spawn.");
             return;
         }
 
@@ -92,21 +152,25 @@ internal static class ShopTableItemPlacementController
             TableFootprint footprint = new(bounds, FootprintPadding);
             float overlapArea = ReservedFootprints.Sum(reserved =>
                 reserved.Footprint.IntersectionArea(footprint));
+            bool hitsLevel = IntersectsLevelGeometry(root, bounds);
             var candidate = new PlacementCandidate(
                 candidateRotation,
                 footprint,
                 yawTurn,
-                overlapArea);
+                overlapArea,
+                hitsLevel);
 
-            // Strict improvement preserves the earlier turn on ties. Ordinary items
-            // retain their authored yaw; both dedicated items prefer +90 degrees.
-            if (!hasBest || candidate.OverlapArea < best.OverlapArea - ClearOverlapArea)
+            // A turn that frees the item from its neighbour is worthless if it buries it in
+            // the wall behind the table, so clearing the level comes before clearing the
+            // neighbour. Within that, strict improvement preserves the earlier turn on ties:
+            // ordinary items keep their authored yaw and the dedicated two keep their +90.
+            if (!hasBest || IsBetterCandidate(candidate, best))
             {
                 best = candidate;
                 hasBest = true;
             }
 
-            if (overlapArea <= ClearOverlapArea)
+            if (!hitsLevel && overlapArea <= ClearOverlapArea)
                 break;
         }
 
@@ -119,14 +183,25 @@ internal static class ShopTableItemPlacementController
 
         Vector3 appliedEuler = best.Rotation.eulerAngles;
         string logMessage =
-            $"[TableItemPlacement] Placed {ItemName(attributes)}: group={marker.GroupId}, " +
+            $"[TableItemPlacement] Placed {ItemName(attributes)}: group={groupId}, " +
             $"original=({originalEuler.x:F1}, {originalEuler.y:F1}, {originalEuler.z:F1}), " +
             $"upright=({appliedEuler.x:F1}, {appliedEuler.y:F1}, {appliedEuler.z:F1}), " +
             $"yawTurn={best.YawTurn:F0}, quarterTurnRule={usesQuarterTurnRule}, " +
-            $"remainingOverlap={best.OverlapArea:F4}.";
+            $"remainingOverlap={best.OverlapArea:F4}, insideLevel={best.HitsLevel}.";
 
         if (best.OverlapArea > ClearOverlapArea)
-            Plugin.Log.LogWarning(logMessage);
+        {
+            // Nothing lateral can be done about it from here: the stabilizer freezes X and
+            // Z, so two items sharing ground can only resolve by climbing over each other,
+            // which is what leaves one of them sitting in the air.
+            Plugin.Log.LogWarning(
+                logMessage + " No turn cleared the overlap, so this item may end up resting on its neighbour.");
+        }
+        else if (best.HitsLevel)
+        {
+            Plugin.Log.LogWarning(
+                logMessage + " Every turn reached into the level, so this item may clip the wall.");
+        }
         else if (Plugin.DebugLogs.Value)
             Plugin.Log.LogInfo(logMessage);
     }
@@ -134,7 +209,11 @@ internal static class ShopTableItemPlacementController
     internal static void FinalizePopulation()
     {
         _populationFinalized = true;
-        PublishStabilizedViewIds();
+
+        // Deferred spawns are still queued; publishing waits for the last one so the
+        // recoverable set is sent once instead of per item.
+        if (PendingPlacements.Count == 0)
+            PublishStabilizedViewIds();
     }
 
     internal static void NoteStabilizerReleased(int viewId)
@@ -173,6 +252,7 @@ internal static class ShopTableItemPlacementController
 
             ActiveStabilizers.Clear();
             StabilizedViewIds.Clear();
+            PendingPlacements.Clear();
             return;
         }
 
@@ -193,6 +273,7 @@ internal static class ShopTableItemPlacementController
             yield break;
 
         _populationFinalized = true;
+        PendingPlacements.Clear();
         ActiveStabilizers.Clear();
         StabilizedViewIds.Clear();
 
@@ -343,6 +424,60 @@ internal static class ShopTableItemPlacementController
             : null;
     }
 
+    private static bool IsBetterCandidate(PlacementCandidate candidate, PlacementCandidate best)
+    {
+        if (candidate.HitsLevel != best.HitsLevel)
+            return !candidate.HitsLevel;
+
+        return candidate.OverlapArea < best.OverlapArea - ClearOverlapArea;
+    }
+
+    /// <summary>
+    /// True when the item, turned this way, reaches into the level around the table - the
+    /// wall behind it above all. The test looks only at the part of the item standing above
+    /// its own base, so the table it rests on is not counted, and it ignores other shop items
+    /// because those are already handled by the reserved footprints.
+    /// </summary>
+    private static bool IntersectsLevelGeometry(Transform root, Bounds bounds)
+    {
+        Vector3 extents = bounds.extents;
+        if (extents.x <= 0f || extents.z <= 0f)
+            return false;
+
+        // Lift the probe clear of the surface the item is standing on.
+        float lift = Mathf.Min(LevelProbeLift, extents.y * 0.5f);
+        var center = new Vector3(bounds.center.x, bounds.center.y + lift, bounds.center.z);
+        var probeExtents = new Vector3(
+            Mathf.Max(0.01f, extents.x - LevelProbeShrink),
+            Mathf.Max(0.01f, extents.y - lift),
+            Mathf.Max(0.01f, extents.z - LevelProbeShrink));
+
+        int hitCount = Physics.OverlapBoxNonAlloc(
+            center,
+            probeExtents,
+            LevelProbeHits,
+            Quaternion.identity,
+            ~0,
+            QueryTriggerInteraction.Ignore);
+
+        for (int i = 0; i < hitCount; i++)
+        {
+            Collider hit = LevelProbeHits[i];
+            LevelProbeHits[i] = null;
+
+            if (hit == null || hit.transform == null || hit.transform.IsChildOf(root))
+                continue;
+
+            // Anything a player could pick up is shop stock, not the level.
+            if (hit.GetComponentInParent<PhysGrabObject>() != null)
+                continue;
+
+            return true;
+        }
+
+        return false;
+    }
+
     private static void ApplyImmediateRotation(Transform root, Quaternion rotation)
     {
         root.rotation = rotation;
@@ -435,6 +570,18 @@ internal static class ShopTableItemPlacementController
         return !string.IsNullOrWhiteSpace(item.itemName) ? item.itemName : item.name;
     }
 
+    private readonly struct PendingTablePlacement
+    {
+        internal readonly Vector3 Position;
+        internal readonly string GroupId;
+
+        internal PendingTablePlacement(Vector3 position, string groupId)
+        {
+            Position = position;
+            GroupId = groupId;
+        }
+    }
+
     private readonly struct PlacementCandidate
     {
         internal readonly Quaternion Rotation;
@@ -442,16 +589,21 @@ internal static class ShopTableItemPlacementController
         internal readonly float YawTurn;
         internal readonly float OverlapArea;
 
+        /// <summary>True when this turn puts the item inside the level itself.</summary>
+        internal readonly bool HitsLevel;
+
         internal PlacementCandidate(
             Quaternion rotation,
             TableFootprint footprint,
             float yawTurn,
-            float overlapArea)
+            float overlapArea,
+            bool hitsLevel)
         {
             Rotation = rotation;
             Footprint = footprint;
             YawTurn = yawTurn;
             OverlapArea = overlapArea;
+            HitsLevel = hitsLevel;
         }
     }
 

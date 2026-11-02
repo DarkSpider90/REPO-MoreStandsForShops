@@ -12,21 +12,35 @@ internal static class ShopPoolPlanner
         if (shopManager == null)
             return;
 
+        ShopCatalogDiagnostics.DumpItemDictionary("pool build");
+
         List<Item> registeredItems = GetRegisteredItems();
         if (registeredItems.Count == 0)
         {
-            shopManager.potentialItems = new List<Item>();
-            shopManager.potentialItemConsumables = new List<Item>();
-            shopManager.potentialItemUpgrades = new List<Item>();
-            shopManager.potentialItemHealthPacks = new List<Item>();
+            // Nothing is registered, so there is nothing to rebuild from. Clearing the
+            // pools here would leave the shop empty instead of falling back to vanilla.
+            Plugin.Log.LogWarning(
+                "[ShopPoolPlanner] StatsManager has no registered items; leaving the vanilla pools untouched.");
             return;
         }
+
+        // Two kinds of item would be lost by the rebuild below, which would silently remove
+        // content from the shop: items another mod injected straight into the pools instead
+        // of registering them in StatsManager.itemDictionary, and items whose itemType this
+        // mod has no category for - vanilla's own player_upgrade items among them, plus any
+        // item type a future game version or a mod introduces. Both are carried over with
+        // the placement vanilla gave them.
+        List<Item> preservedUpgrades = CollectPreservedItems(shopManager.potentialItemUpgrades, registeredItems);
+        List<Item> preservedStandard = CollectPreservedItems(shopManager.potentialItems, registeredItems);
+        ReportClearedPreservedItems("consumables", shopManager.potentialItemConsumables, registeredItems);
+        ReportClearedPreservedItems("health packs", shopManager.potentialItemHealthPacks, registeredItems);
 
         // Vanilla builds its pools from maxAmountInShop minus the number bought in
         // previous shops. The mod's Item Counts are current-shop targets, so rebuild
         // the visible pools from the complete registered catalogue instead of trying
         // to repair an already truncated vanilla list.
         shopManager.potentialItemUpgrades = BuildConfiguredPool(registeredItems, "Total Upgrades");
+        MergePreservedItems(shopManager.potentialItemUpgrades, preservedUpgrades, "Total Upgrades");
         // Health packs are selected directly by the dedicated health/grenade shelf.
         // Keeping a second vanilla health pool would let the same category leak back
         // into arbitrary healthPack volumes and defeat the shelf's spacing rules.
@@ -37,8 +51,9 @@ internal static class ShopPoolPlanner
         foreach (string countKey in ShopStockCatalog.StandardBudgetCountKeys)
             standardPool.AddRange(BuildConfiguredPool(registeredItems, countKey));
 
-        standardPool.Shuffle();
         shopManager.potentialItems = standardPool;
+        MergePreservedItems(shopManager.potentialItems, preservedStandard, "standard");
+        standardPool.Shuffle();
 
         if (Plugin.DebugLogs.Value)
         {
@@ -122,6 +137,62 @@ internal static class ShopPoolPlanner
             Plugin.Log.LogWarning(message + " Eligible items reached their Same Item Copies limits.");
         else if (Plugin.DebugLogs.Value)
             Plugin.Log.LogInfo(message);
+    }
+
+    /// <summary>
+    /// Returns the items a pool holds that the registered catalogue does not know, which
+    /// means another mod added them to the pool directly.
+    /// </summary>
+    private static List<Item> CollectPreservedItems(List<Item> pool, List<Item> registeredItems)
+    {
+        if (pool == null || pool.Count == 0)
+            return new List<Item>();
+
+        var known = new HashSet<string>(registeredItems.Select(ItemIdentity), StringComparer.Ordinal);
+
+        return pool
+            .Where(item => item != null && !IsRebuiltByThisMod(item, known))
+            .ToList();
+    }
+
+    /// <summary>
+    /// True when the rebuilt pools can select this item again, so dropping vanilla's copy
+    /// of it loses nothing. False for anything the rebuild cannot reproduce.
+    /// </summary>
+    private static bool IsRebuiltByThisMod(Item item, HashSet<string> known)
+    {
+        return known.Contains(ItemIdentity(item)) &&
+               ShopStockCatalog.TryGetConfigKeys(item, out _, out _);
+    }
+
+    private static void MergePreservedItems(List<Item> pool, List<Item> preservedItems, string poolName)
+    {
+        if (pool == null || preservedItems == null || preservedItems.Count == 0)
+            return;
+
+        pool.AddRange(preservedItems);
+
+        Plugin.Log.LogInfo(
+            $"[ShopPoolPlanner] Kept {preservedItems.Count} item(s) vanilla put in the {poolName} pool that " +
+            $"this mod's categories cannot reproduce: {DescribeItems(preservedItems)}.");
+    }
+
+    private static void ReportClearedPreservedItems(string poolName, List<Item> pool, List<Item> registeredItems)
+    {
+        List<Item> preservedItems = CollectPreservedItems(pool, registeredItems);
+        if (preservedItems.Count == 0)
+            return;
+
+        Plugin.Log.LogWarning(
+            $"[ShopPoolPlanner] {preservedItems.Count} item(s) vanilla put in the {poolName} pool are dropped " +
+            $"because that pool is replaced by the dedicated shelf: {DescribeItems(preservedItems)}.");
+    }
+
+    private static string DescribeItems(IEnumerable<Item> items)
+    {
+        return string.Join(", ", items
+            .GroupBy(ItemIdentity, StringComparer.Ordinal)
+            .Select(group => $"{ItemName(group.First())} x{group.Count()}"));
     }
 
     private static List<Item> GetRegisteredItems()

@@ -1,3 +1,5 @@
+using MoreStandsForShops.Utilities;
+
 namespace MoreStandsForShops.Shop;
 
 internal static class ShopItemLimitPlanner
@@ -9,10 +11,17 @@ internal static class ShopItemLimitPlanner
     internal static void ResetForSession()
     {
         _spawnChanceConfigsEnsured = false;
+        ShopCatalogDiagnostics.Reset();
     }
 
     internal static void ApplyConfiguredItemLimits()
     {
+        // Vanilla clears itemDictionary whenever it reloads it, which drops every modded
+        // item. Put REPOLib's items back before anything reads the dictionary, otherwise
+        // that content cannot be stocked and the per-item config entries below never get
+        // created for it either.
+        RepoLibCatalog.RestoreMissingItems();
+
         var itemDict = StatsManager.instance?.itemDictionary;
         if (itemDict == null)
             return;
@@ -21,6 +30,7 @@ internal static class ShopItemLimitPlanner
         // а не при каждом вызове ApplyConfiguredItemLimits
         if (!_spawnChanceConfigsEnsured)
         {
+            ShopCatalogDiagnostics.DumpItemDictionary("config bind");
             Plugin.EnsureItemSpawnChanceConfigs(itemDict.Values);
             _spawnChanceConfigsEnsured = true;
         }

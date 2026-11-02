@@ -52,7 +52,9 @@ public static class DroneCrystalStandSpawner
         Transform module = FindTransformByPath(CosmeticModuleName);
         if (module == null)
         {
-            Plugin.Log.LogWarning("[DroneCrystalStandSpawner] Cosmetic Machine module not found.");
+            Plugin.Log.LogWarning(
+                $"[DroneCrystalStandSpawner] Cosmetic Machine module '{CosmeticModuleName}' not found. " +
+                ShopModuleDiagnostics.DescribeLevelModules());
             return false;
         }
 

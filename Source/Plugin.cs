@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Text;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
 using MoreStandsForShops.Network;
+using MoreStandsForShops.Utilities;
 
 namespace MoreStandsForShops;
 
@@ -20,6 +22,9 @@ public class Plugin : BaseUnityPlugin
     internal static ConfigEntry<bool> EnableAdditionalUpgradeStand;
     internal static ConfigEntry<bool> EnableVanillaShelfTableRewrite;
     internal static ConfigEntry<bool> DisableShopPoolLimit;
+    internal static ConfigEntry<bool> KeepItemDictionaryIntact;
+    internal static ConfigEntry<bool> DeliverEveryPurchasedCopy;
+    internal static ConfigEntry<bool> DeliverEveryPurchasedItem;
     internal static ConfigEntry<bool> DebugLogs;
 
     // Item Counts
@@ -114,10 +119,59 @@ public class Plugin : BaseUnityPlugin
 
         LoadConfig();
 
-        _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
-        _harmony.PatchAll();
+        VanillaShopApi.LogResolvedMembers();
+        ApplyPatches();
 
         Log.LogInfo($"{MyPluginInfo.PLUGIN_NAME} v{MyPluginInfo.PLUGIN_VERSION} loaded.");
+    }
+
+    /// <summary>
+    /// Patches one class at a time so a single patch that a game update invalidates
+    /// cannot abort the whole plugin the way <c>Harmony.PatchAll</c> does.
+    /// </summary>
+    private void ApplyPatches()
+    {
+        _harmony = new Harmony(MyPluginInfo.PLUGIN_GUID);
+
+        foreach (Type type in AccessTools.GetTypesFromAssembly(Assembly.GetExecutingAssembly()))
+        {
+            try
+            {
+                List<MethodInfo> patched = _harmony.CreateClassProcessor(type).Patch();
+                if (patched != null && patched.Count > 0)
+                    continue;
+
+                // Harmony silently ignores a class that carries no [HarmonyPatch] attribute
+                // of its own, however its methods are annotated, so such a patch never runs
+                // and nothing says so. Catch that here instead of in a bug report.
+                if (DeclaresHarmonyPatchMethods(type))
+                {
+                    Log.LogError(
+                        $"[Plugin] {type.FullName} declares Harmony patch methods but carries no " +
+                        "[HarmonyPatch] attribute on the class itself, so none of them were applied.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.LogError($"[Plugin] Failed to apply patches from {type.FullName}; continuing. {ex}");
+            }
+        }
+    }
+
+    private static bool DeclaresHarmonyPatchMethods(Type type)
+    {
+        foreach (MethodInfo method in AccessTools.GetDeclaredMethods(type))
+        {
+            if (method.GetCustomAttribute<HarmonyPrefix>() != null ||
+                method.GetCustomAttribute<HarmonyPostfix>() != null ||
+                method.GetCustomAttribute<HarmonyTranspiler>() != null ||
+                method.GetCustomAttribute<HarmonyFinalizer>() != null)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void LoadConfig()
@@ -127,12 +181,16 @@ public class Plugin : BaseUnityPlugin
         EnableAdditionalUpgradeStand = Config.Bind("General", "Enable Additional Upgrade Stand", true, "Spawn a second upgrade stand in the shop.");
         EnableVanillaShelfTableRewrite = Config.Bind("General", "Enable Vanilla Shelf Table Rewrite", true, "Move grenades to the lower health shelf and give vanilla table places safe adaptive item-size slots.");
         DisableShopPoolLimit = Config.Bind("General", "Disable Shop Pool Limit", true, "Attempt the complete configured current-shop pool instead of applying vanilla's accumulated purchase-based pool limit.");
+        KeepItemDictionaryIntact = Config.Bind("General", "Keep Item Catalogue Intact", true, "Refuse requests from other mods to rebuild the game's item catalogue in the middle of a run. Such a rebuild drops every modded item, which is why modded shop purchases stop arriving in the truck.");
+        DeliverEveryPurchasedCopy = Config.Bind("General", "Deliver Every Purchased Copy", true, "Hand over every copy of an item that was paid for. The game otherwise caps a delivery at the number of copies it expects you to be able to buy - one gun, three grenades - and drops the rest without refunding them.");
+        DeliverEveryPurchasedItem = Config.Bind("General", "Deliver Every Purchased Item", true, "Use the free space inside the truck when the group buys more items of one size than the truck has places for, so nothing is left behind on the way to the level.");
         DebugLogs = Config.Bind("General", "Debug Logs", false, "Enable detailed debug logging for troubleshooting.");
 
         // ========== Item Counts ==========
         var ic = "Item Counts";
-        ItemCounts["Upgrades Per Stand"] = Config.Bind(ic, "Upgrades Per Stand", 8, new ConfigDescription("Upgrade items per stand (0-14).", new AcceptableValueRange<int>(0, 14)));
-        ItemCounts["Total Upgrades"] = Config.Bind(ic, "Total Upgrades", 14, new ConfigDescription("Total upgrade items across the vanilla stand and passive second stand (0-28).", new AcceptableValueRange<int>(0, 28)));
+        // Both stands have 14 physical slots, so the defaults fill them completely.
+        ItemCounts["Upgrades Per Stand"] = Config.Bind(ic, "Upgrades Per Stand", 14, new ConfigDescription("Upgrade items per stand (0-14).", new AcceptableValueRange<int>(0, 14)));
+        ItemCounts["Total Upgrades"] = Config.Bind(ic, "Total Upgrades", 28, new ConfigDescription("Total upgrade items across the vanilla stand and passive second stand (0-28).", new AcceptableValueRange<int>(0, 28)));
         ItemCounts["Drones"] = Config.Bind(ic, "Drones", 4, new ConfigDescription("Drone items to spawn (0-8).", new AcceptableValueRange<int>(0, 8)));
         ItemCounts["Power Crystals"] = Config.Bind(ic, "Power Crystals", 3, new ConfigDescription("Power crystals (0-5).", new AcceptableValueRange<int>(0, 5)));
         ItemCounts["Orbs"] = Config.Bind(ic, "Orbs", 1, new ConfigDescription("Orbs (0-3).", new AcceptableValueRange<int>(0, 3)));

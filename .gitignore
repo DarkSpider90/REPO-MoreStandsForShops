@@ -24,3 +24,6 @@ stage_*/
 *.log
 Thumbs.db
 Desktop.ini
+
+# Local tooling
+.serena/

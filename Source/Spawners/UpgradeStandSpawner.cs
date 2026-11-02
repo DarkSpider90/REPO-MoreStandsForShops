@@ -22,6 +22,16 @@ public static class UpgradeStandSpawner
     private static Coroutine _cartRecheckRoutine;
     private static bool _shopPopulationCompleted;
     private static bool _cartCandidatesCached;
+    private static float _lastDeferredSpawnTime;
+    private static float _populationCompletedTime;
+
+    /// <summary>
+    /// How long after the last deferred spawn the audit keeps looking. From v0.5.0 on the
+    /// game only records shop spawns during population and instantiates them afterwards,
+    /// a couple of milliseconds per frame, so a pass that finds nothing usually means the
+    /// carts have not been created yet rather than that there is nothing to correct.
+    /// </summary>
+    private const float DeferredSpawnSettleSeconds = 2f;
 
 
     internal static void ResetForLevelChange()
@@ -41,6 +51,8 @@ public static class UpgradeStandSpawner
         _cartRecheckRoutine = null;
         _shopPopulationCompleted = false;
         _cartCandidatesCached = false;
+        _lastDeferredSpawnTime = 0f;
+        _populationCompletedTime = 0f;
         CachedCartCandidates.Clear();
         CartAuditCandidates.Clear();
         MovedCartTargets.Clear();
@@ -85,14 +97,17 @@ public static class UpgradeStandSpawner
             .OrderByDescending(point => point.SourceCount)
             .ToList();
 
+        // Collected so a failing shop can report why every point was rejected, instead
+        // of only saying that none was valid.
+        var rejections = new List<string>();
+
         foreach (var point in points)
         {
             // Find main module by full path from root
             Transform module = FindTransformByPath(point.MainModule);
             if (module == null)
             {
-                if (Plugin.DebugLogs.Value)
-                    Plugin.Log.LogInfo($"[UpgradeStandSpawner] Module '{point.MainModule}' not found.");
+                Reject(rejections, point.VariantId, $"module '{point.MainModule}' is not in the scene");
                 continue;
             }
 
@@ -103,23 +118,32 @@ public static class UpgradeStandSpawner
             // Check wall proximity (must be against a wall)
             if (!IsAgainstWall(position, rotation))
             {
-                if (Plugin.DebugLogs.Value)
-                    Plugin.Log.LogInfo($"[UpgradeStandSpawner] Variant '{point.VariantId}' rejected: no back wall within 0.5m. local={point.LocalPosition}, world={position}, yaw={point.LocalYaw}, sourceCount={point.SourceCount}.");
+                Reject(
+                    rejections,
+                    point.VariantId,
+                    $"no back wall within 0.5m. local={point.LocalPosition}, world={position}, " +
+                    $"yaw={point.LocalYaw}, sourceCount={point.SourceCount}");
                 continue;
             }
 
             if (ScenePathUtility.HasActivePath(point.RejectIfPresentPaths, out string presetReject))
             {
-                if (Plugin.DebugLogs.Value)
-                    Plugin.Log.LogInfo($"[UpgradeStandSpawner] Variant '{point.VariantId}' rejected: preset protected path is active '{presetReject}'. local={point.LocalPosition}, world={position}, yaw={point.LocalYaw}, sourceCount={point.SourceCount}.");
+                Reject(
+                    rejections,
+                    point.VariantId,
+                    $"preset protected path is active '{presetReject}'. local={point.LocalPosition}, " +
+                    $"world={position}, yaw={point.LocalYaw}, sourceCount={point.SourceCount}");
                 continue;
             }
 
             // Check for protected objects
             if (HasProtectedOverlap(position, rotation, protectPaintingObjects, out string protectedObj))
             {
-                if (Plugin.DebugLogs.Value)
-                    Plugin.Log.LogInfo($"[UpgradeStandSpawner] Variant '{point.VariantId}' rejected: protected overlap '{protectedObj}'. local={point.LocalPosition}, world={position}, yaw={point.LocalYaw}, sourceCount={point.SourceCount}.");
+                Reject(
+                    rejections,
+                    point.VariantId,
+                    $"protected overlap '{protectedObj}'. local={point.LocalPosition}, world={position}, " +
+                    $"yaw={point.LocalYaw}, sourceCount={point.SourceCount}");
                 continue;
             }
 
@@ -183,8 +207,23 @@ public static class UpgradeStandSpawner
             return true;
         }
 
-        Plugin.Log.LogWarning("[UpgradeStandSpawner] No valid spawn point found.");
+        Plugin.Log.LogWarning(
+            $"[UpgradeStandSpawner] No valid spawn point found among {points.Count} preset point(s). " +
+            ShopModuleDiagnostics.DescribeLevelModules());
+
+        foreach (string rejection in rejections)
+            Plugin.Log.LogWarning($"[UpgradeStandSpawner]   {rejection}");
         return false;
+    }
+
+
+    private static void Reject(List<string> rejections, string variantId, string reason)
+    {
+        string rejection = $"'{variantId}' rejected: {reason}.";
+        rejections.Add(rejection);
+
+        if (Plugin.DebugLogs.Value)
+            Plugin.Log.LogInfo($"[UpgradeStandSpawner] Variant {rejection}");
     }
 
 
@@ -297,9 +336,29 @@ public static class UpgradeStandSpawner
         EnsureCartOverlapRecheck(position, rotation);
     }
 
+    /// <summary>
+    /// Called as each recorded shop spawn is instantiated. Keeps the audit awake while
+    /// items are still appearing and drops the candidate list so the new object is seen.
+    /// </summary>
+    internal static void NoteDeferredSpawnApplied()
+    {
+        _lastDeferredSpawnTime = Time.time;
+        _cartCandidatesCached = false;
+    }
+
+    /// <summary>
+    /// True once nothing has been instantiated for a while. Measured from the later of the
+    /// end of population and the last spawn applied, so the quiet moment between the two -
+    /// when population has finished but the first item has yet to appear - does not read as
+    /// the end of it.
+    /// </summary>
+    private static bool IsDeferredSpawningSettled =>
+        Time.time - Mathf.Max(_lastDeferredSpawnTime, _populationCompletedTime) > DeferredSpawnSettleSeconds;
+
     public static void SchedulePostPopulateCartOverlapRecheck()
     {
         _shopPopulationCompleted = true;
+        _populationCompletedTime = Time.time;
 
         if (Plugin.Instance == null || !SemiFunc.IsMasterClientOrSingleplayer())
             return;
@@ -346,7 +405,7 @@ public static class UpgradeStandSpawner
 
     private static bool ShouldStopCartRechecks(int movedCount)
     {
-        if (!_shopPopulationCompleted || movedCount != 0)
+        if (!_shopPopulationCompleted || movedCount != 0 || !IsDeferredSpawningSettled)
             return false;
 
         _cartRecheckRoutine = null;
@@ -952,6 +1011,9 @@ public static class UpgradeStandSpawner
                 CartAuditCandidates.Add(moveTarget);
         }
 
+        // Rebuilt whenever a spawn has landed since the last pass: the list used to be
+        // built once, and with the spawns now arriving later than population it was being
+        // filled before a single cart existed and never refreshed.
         if (_shopPopulationCompleted && !_cartCandidatesCached)
         {
             _cartCandidatesCached = true;
